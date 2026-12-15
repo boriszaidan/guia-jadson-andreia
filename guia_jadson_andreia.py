@@ -372,4 +372,4 @@ with st.container(key=f"secao_{tipo}"):
                         st.session_state[f"ver_{pid}"] = ver + 1
                         lista_campos = ", ".join(NOMES_CAMPOS[k] for k in novos)
                         st.session_state[f"msg_ok_{pid}"] = (
-                            f"Preenchido pelo Google Maps: {
+                           f"Preenchido pelo Google Maps: {lista_campos}."
