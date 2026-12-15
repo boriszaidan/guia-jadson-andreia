@@ -1,12 +1,13 @@
 """
 Guia Jadson & Andreia - restaurantes e hotéis de Brasília
-Versão na nuvem com PostgreSQL (Neon) + preenchimento inteligente com dados do Google Maps.
+Versão na nuvem com PostgreSQL (Neon) + preenchimento automático via Google Maps (Places API New).
 """
 import json
 import os
-import re
 import unicodedata
+import urllib.error
 import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from datetime import date
 
@@ -58,20 +59,29 @@ NOMES_CAMPOS = {
     "contact": "Telefone / site",
 }
 
+PRECO_GOOGLE = {
+    "PRICE_LEVEL_FREE": "Grátis",
+    "PRICE_LEVEL_INEXPENSIVE": "$",
+    "PRICE_LEVEL_MODERATE": "$$",
+    "PRICE_LEVEL_EXPENSIVE": "$$$",
+    "PRICE_LEVEL_VERY_EXPENSIVE": "$$$$",
+}
 
-# ---------------------------------------------------------------- banco na nuvem
-def _get_db_url():
+
+# ---------------------------------------------------------------- configurações / secrets
+def _get_secret(chave):
     try:
-        if "DATABASE_URL" in st.secrets:
-            return str(st.secrets["DATABASE_URL"]).strip()
+        if chave in st.secrets:
+            return str(st.secrets[chave]).strip()
     except Exception:
         pass
-    return (os.environ.get("DATABASE_URL") or "").strip()
+    return (os.environ.get(chave) or "").strip()
 
 
+# ---------------------------------------------------------------- banco na nuvem
 @contextmanager
 def get_cursor():
-    url = _get_db_url()
+    url = _get_secret("DATABASE_URL")
     if not url:
         st.error("Falta configurar DATABASE_URL nos Secrets do Streamlit.")
         st.stop()
@@ -156,6 +166,82 @@ def delete_place(pid):
         cur.execute("DELETE FROM places WHERE id=%s", (pid,))
 
 
+# ---------------------------------------------------------------- Google Maps (Places API New)
+def lookup_google_maps(name, tipo):
+    """Busca os dados oficiais do local no Google Maps usando Places API (New)."""
+    api_key = _get_secret("GOOGLE_MAPS_API_KEY")
+    if not api_key:
+        raise ValueError(
+            "Falta configurar GOOGLE_MAPS_API_KEY nos Secrets do Streamlit."
+        )
+
+    what = "hotel" if tipo == "h" else "restaurante"
+    payload = {
+        "textQuery": f"{what} {name} Brasília DF",
+        "languageCode": "pt-BR",
+        "regionCode": "BR",
+        "pageSize": 1,
+        "locationBias": {
+            "circle": {
+                "center": {"latitude": -15.7939, "longitude": -47.8828},
+                "radius": 35000.0,
+            }
+        },
+    }
+
+    field_mask = ",".join([
+        "places.displayName",
+        "places.formattedAddress",
+        "places.primaryTypeDisplayName",
+        "places.priceLevel",
+        "places.nationalPhoneNumber",
+        "places.websiteUri",
+    ])
+
+    req = urllib.request.Request(
+        "https://places.googleapis.com/v1/places:searchText",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": api_key,
+            "X-Goog-FieldMask": field_mask,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detalhe = ""
+        try:
+            err_json = json.loads(e.read().decode("utf-8"))
+            detalhe = err_json.get("error", {}).get("message", "")
+        except Exception:
+            pass
+        raise ValueError(f"Erro do Google Maps ({e.code}): {detalhe or e.reason}")
+
+    places_found = data.get("places") or []
+    if not places_found:
+        raise ValueError("Lugar não encontrado no Google Maps em Brasília.")
+
+    place = places_found[0]
+
+    categoria = (place.get("primaryTypeDisplayName") or {}).get("text", "")
+    endereco = (place.get("formattedAddress") or "").replace(", Brasil", "").strip()
+    preco = PRECO_GOOGLE.get(place.get("priceLevel", ""), "")
+    tel = (place.get("nationalPhoneNumber") or "").strip()
+    site = (place.get("websiteUri") or "").strip()
+    contato = " | ".join(x for x in (tel, site) if x)
+
+    return {
+        "kind": categoria,
+        "area": endereco,
+        "price": preco,
+        "contact": contato,
+    }
+
+
 # ---------------------------------------------------------------- utilidades
 def average(p):
     vals = [v for v in json.loads(p["ratings"] or "{}").values() if v]
@@ -174,156 +260,6 @@ def parse_date(iso_str):
         return date.fromisoformat(iso_str)
     except ValueError:
         return date.today()
-
-
-def _limpar_linha(linha):
-    """Remove rótulos comuns e ícones no início de linhas copiadas do Google Maps."""
-    linha = re.sub(r"^(?:Endereço|Endereco|Localização|Telefone|Site|Website|Preço|Categoria)\s*:\s*", "", linha, flags=re.I)
-    linha = re.sub(r"^[\W_]+(?=[A-Za-zÀ-ÿ0-9])", "", linha)
-    return " ".join(linha.split()).strip()
-
-
-def _extrair_categoria_texto(linhas, texto_completo, tipo):
-    prefixos = (
-        r"^(?:Hotel(?:\s+\d+\s+estrelas)?|Resort|Pousada|Hostel|Flat|Albergue|Apart-hotel)\b"
-        if tipo == "h"
-        else r"^(?:Restaurante|Churrascaria|Pizzaria|Hamburgueria|Bar|Pub|Bistr[oô]|Cafeteria|Caf[eé]|Padaria|Confeitaria|Lanchonete|Sorveteria|Steakhouse|Buffet|Self-service|Cozinha|Comida|Sushi|Izakaya|Trattoria|Cantina|Osteria|Tapas|Gelateria)\b"
-    )
-    for raw in linhas:
-        l = _limpar_linha(raw)
-        if not l or len(l) > 65:
-            continue
-        if re.search(prefixos, l, re.I) and not re.search(r"https?://|\d{4}-\d{4}|bras[ií]lia\s*[-,]\s*df", l, re.I):
-            return l
-
-    t = texto_completo.lower()
-    if tipo == "h":
-        opcoes = [
-            ("hotel 5 estrelas", "Hotel 5 estrelas"),
-            ("hotel 4 estrelas", "Hotel 4 estrelas"),
-            ("hotel 3 estrelas", "Hotel 3 estrelas"),
-            ("resort", "Resort"),
-            ("boutique", "Hotel Boutique"),
-            ("luxo", "Luxo"),
-            ("executivo", "Executivo"),
-            ("pousada", "Pousada"),
-            ("flat", "Flat / Hotel"),
-            ("hotel", "Hotel"),
-        ]
-    else:
-        opcoes = [
-            ("churrascaria", "Churrascaria"),
-            ("italiana", "Italiana"),
-            ("italiano", "Italiana"),
-            ("japonesa", "Japonesa"),
-            ("japonês", "Japonesa"),
-            ("árabe", "Árabe"),
-            ("nordestina", "Nordestina"),
-            ("pizzaria", "Pizzaria"),
-            ("hamburgueria", "Hamburgueria"),
-            ("francesa", "Francesa"),
-            ("francês", "Francesa"),
-            ("peruana", "Peruana"),
-            ("peruano", "Peruana"),
-            ("mexicana", "Mexicana"),
-            ("portuguesa", "Portuguesa"),
-            ("mineira", "Mineira"),
-            ("frutos do mar", "Frutos do mar"),
-            ("contemporânea", "Contemporânea"),
-            ("contemporâneo", "Contemporânea"),
-            ("brasileira", "Brasileira"),
-            ("cafeteria", "Cafeteria"),
-            ("bistrô", "Bistrô"),
-            ("bar", "Bar"),
-        ]
-    for palavra, rotulo in opcoes:
-        if palavra in t:
-            return rotulo
-    return ""
-
-
-def _extrair_endereco_maps(linhas, current_name=""):
-    padrao_quadra = (
-        r"\b(?:CLS|CLN|SQS|SQN|SHS|SHN|SHTN|SHIN|SHIS|SCLN|SCLS|SCS|SCN|SCES|CRS|CRN|"
-        r"QI|QL|SMAS|SIA|SIG|SAAN|STN|EQS|EQN|QNA|QNB|QNC|QND|QNE|QNF|QS|QN)\b"
-    )
-    padrao_regiao = (
-        r"\b(?:Bras[ií]lia\s*[-,]\s*DF|Asa Sul|Asa Norte|Lago Sul|Lago Norte|Sudoeste|"
-        r"Noroeste|Plano Piloto|Setor Hoteleiro|Pont[aã]o|Águas Claras|Aguas Claras|"
-        r"ParkShopping|Iguatemi|Pier 21|Guará|Taguatinga|Cruzeiro|Octogonal|"
-        r"Bloco|Quadra|Conjunto|Trecho|Loja|CEP|7\d{4}-?\d{3})\b"
-    )
-    nome_norm = _norm_name(current_name)
-
-    melhor = ""
-    for raw in linhas:
-        l = _limpar_linha(raw)
-        if not l or _norm_name(l) == nome_norm:
-            continue
-        if re.search(r"https?://|maps\.app\.goo\.gl", l, re.I):
-            continue
-        if re.fullmatch(r"(?:\+?55\s*)?\(?\d{2}\)?[\s.-]*9?\d{4}[-\s.]?\d{4}", l):
-            continue
-        if re.search(padrao_quadra, l, re.I) or re.search(padrao_regiao, l, re.I):
-            if len(l) > len(melhor):
-                melhor = l
-    return melhor
-
-
-def parse_google_maps_text(texto, tipo, current_name=""):
-    """Extrai categoria, endereço, faixa de preço, telefone e site do texto copiado do Google Maps."""
-    linhas = [l.strip() for l in (texto or "").splitlines() if l.strip()]
-    completo = "\n".join(linhas)
-
-    # 1) Telefone
-    tel_match = re.search(
-        r"(?:\+?55\s*)?\(?\d{2}\)?[\s.-]*9?\d{4}[-\s.]?\d{4}|0800[\s.-]?\d{3}[\s.-]?\d{4}",
-        completo,
-    )
-    tel = tel_match.group(0).strip() if tel_match else ""
-
-    # 2) Site (ignora links do próprio Google Maps)
-    site = ""
-    urls = re.findall(
-        r"(?:https?://[^\s]+|\b(?:www\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:com\.br|com|org\.br|org|net|gov\.br|io|app|me|site|online|restaurant|hotel|br)(?:/[^\s]*)?)",
-        completo,
-        re.I,
-    )
-    for u in urls:
-        u_limpo = u.rstrip(".,;)")
-        if not any(
-            ign in u_limpo.lower()
-            for ign in ("maps.app.goo.gl", "goo.gl/maps", "google.com/maps", "g.page")
-        ):
-            site = u_limpo
-            break
-
-    contato = " | ".join(x for x in (tel, site) if x)
-
-    # 3) Faixa de preço (aceita "R$ 100–200", "R$ 200+" ou "$$$")
-    preco = ""
-    faixa_rs = re.search(
-        r"R\$\s*\d[\d.,]*(?:\s*[–-]\s*(?:R\$\s*)?\d[\d.,]*|\+)?",
-        completo,
-        re.I,
-    )
-    if faixa_rs:
-        preco = " ".join(faixa_rs.group(0).split())
-    else:
-        cifroes = re.search(r"(?<![A-Za-z0-9\$])(\${1,4})(?!\s*\d|\$)", completo)
-        if cifroes:
-            preco = cifroes.group(1)
-
-    # 4) Endereço e Categoria
-    endereco = _extrair_endereco_maps(linhas, current_name)
-    categoria = _extrair_categoria_texto(linhas, completo, tipo)
-
-    return {
-        "kind": categoria,
-        "area": endereco,
-        "price": preco,
-        "contact": contato,
-    }
 
 
 # ---------------------------------------------------------------- interface
@@ -420,68 +356,37 @@ for p in places:
         f"msg_{pid}" in st.session_state
         or f"msg_ok_{pid}" in st.session_state
         or f"msg_warn_{pid}" in st.session_state
-        or st.session_state.get(f"fill_open_{pid}", False)
         or st.session_state.get(f"confirm_{pid}", False)
     )
 
     with st.expander(titulo, expanded=manter_aberto):
         b1, b2 = st.columns(2)
-        if b1.button("✨ Preencher dados", key=f"open_fill_{pid}"):
-            st.session_state[f"fill_open_{pid}"] = not st.session_state.get(
-                f"fill_open_{pid}", False
-            )
-            st.rerun()
-
+        preencher_click = b1.button("✨ Preencher dados", key=f"fill_{pid}")
         maps_url = (
             "https://www.google.com/maps/search/?api=1&query="
             + urllib.parse.quote(f"{p['name']} Brasília DF")
         )
         b2.link_button("📍 Abrir no Google Maps", maps_url)
 
-        if st.session_state.get(f"fill_open_{pid}", False):
-            with st.form(f"form_fill_{pid}", clear_on_submit=True):
-                texto_maps = st.text_area(
-                    "Cole aqui as informações copiadas do Google Maps",
-                    placeholder=(
-                        "Exemplo:\n"
-                        "Restaurante contemporâneo\n"
-                        "R$ 100–200\n"
-                        "CLS 402 Bloco B - Asa Sul, Brasília - DF\n"
-                        "(61) 3224-8429\n"
-                        "domfrancisco.com.br"
-                    ),
-                    height=130,
-                )
-                f1, f2 = st.columns(2)
-                aplicar = f1.form_submit_button("✨ Preencher campos", type="primary")
-                cancelar = f2.form_submit_button("Cancelar")
-
-                if cancelar:
-                    st.session_state[f"fill_open_{pid}"] = False
-                    st.rerun()
-
-                if aplicar:
-                    if not texto_maps.strip():
-                        st.session_state[f"msg_warn_{pid}"] = (
-                            "Cole primeiro o texto copiado do Google Maps."
-                        )
-                        st.rerun()
-                    extraidos = parse_google_maps_text(texto_maps, tipo, p["name"] or "")
-                    novos = {k: v for k, v in extraidos.items() if v}
-                    if novos:
-                        update_place(pid, **novos)
-                        st.session_state[f"ver_{pid}"] = ver + 1
-                        st.session_state[f"fill_open_{pid}"] = False
-                        lista_campos = ", ".join(NOMES_CAMPOS[k] for k in novos)
-                        st.session_state[f"msg_ok_{pid}"] = (
-                            f"Campos preenchidos: {lista_campos}."
-                        )
-                    else:
-                        st.session_state[f"msg_warn_{pid}"] = (
-                            "Não reconheci endereço, preço, tipo ou contato nesse texto. "
-                            "Tente copiar a ficha completa do Google Maps."
-                        )
-                    st.rerun()
+        if preencher_click:
+            try:
+                with st.spinner("Buscando no Google Maps..."):
+                    d = lookup_google_maps(p["name"], tipo)
+                novos = {k: v for k, v in d.items() if v}
+                if novos:
+                    update_place(pid, **novos)
+                    st.session_state[f"ver_{pid}"] = ver + 1
+                    lista_campos = ", ".join(NOMES_CAMPOS[k] for k in novos)
+                    st.session_state[f"msg_ok_{pid}"] = (
+                        f"Preenchido pelo Google Maps: {lista_campos}."
+                    )
+                else:
+                    st.session_state[f"msg_warn_{pid}"] = (
+                        "O Google Maps não retornou dados extras para este lugar."
+                    )
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
 
         if f"msg_{pid}" in st.session_state:
             st.info(st.session_state.pop(f"msg_{pid}"))
