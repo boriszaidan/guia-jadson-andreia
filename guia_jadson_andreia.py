@@ -1,10 +1,11 @@
 """
 Guia Jadson & Andreia - restaurantes e hotéis de Brasília
-Versão na nuvem com PostgreSQL (Neon) + busca gratuita (OpenStreetMap + ddgs).
+Versão na nuvem com PostgreSQL (Neon) + busca gratuita (Photon + OpenStreetMap + ddgs).
 """
 import json
 import os
 import re
+import unicodedata
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
@@ -15,17 +16,7 @@ from psycopg2.extras import RealDictCursor
 import streamlit as st
 
 SEED = [
-    ("r", "Dom Francisco", "Contemporânea", "Asa Sul", "$$$"),
-    ("r", "Piantella", "Italiana / Brasileira", "Asa Sul", "$$$"),
-    ("r", "Beirute", "Bar / Árabe", "Asa Sul", "$$"),
-    ("r", "Mangai", "Nordestina (self-service)", "Asa Norte", "$$"),
-    ("r", "Bar Brasília", "Bar / Chopp", "Asa Sul", "$$"),
-    ("r", "Pobre Juan", "Churrascaria", "Plano Piloto", "$$$"),
-    ("h", "Brasília Palace Hotel", "Luxo / Histórico", "Plano Piloto", "$$$$"),
-    ("h", "Kubitschek Plaza Hotel", "Executivo", "Setor Hoteleiro Norte", "$$$"),
-    ("h", "Meliá Brasil 21", "Executivo", "Setor Hoteleiro Sul", "$$$"),
-    ("h", "Windsor Plaza Brasília", "Executivo", "Setor Hoteleiro Sul", "$$$"),
-    ("h", "Royal Tulip Brasília Alvorada", "Resort urbano", "Lago Norte", "$$$$"),
+    ("r", "Dom Francisco", "Contemporânea", "Asa Sul", "$$$"), ("r", "Piantella", "Italiana / Brasileira", "Asa Sul", "$$$"), ("r", "Beirute", "Bar / Árabe", "Asa Sul", "$$"), ("r", "Mangai", "Nordestina (self-service)", "Asa Norte", "$$"), ("r", "Bar Brasília", "Bar / Chopp", "Asa Sul", "$$"), ("r", "Pobre Juan", "Churrascaria", "Plano Piloto", "$$$"), ("h", "Brasília Palace Hotel", "Luxo / Histórico", "Plano Piloto", "$$$$"), ("h", "Kubitschek Plaza Hotel", "Executivo", "Setor Hoteleiro Norte", "$$$"), ("h", "Meliá Brasil 21", "Executivo", "Setor Hoteleiro Sul", "$$$"), ("h", "Windsor Plaza Brasília", "Executivo", "Setor Hoteleiro Sul", "$$$"), ("h", "Royal Tulip Brasília Alvorada", "Resort urbano", "Lago Norte", "$$$$"),
 ]
 
 RATINGS = {
@@ -105,6 +96,29 @@ def init_db():
             )
 
 
+def _norm_name(s):
+    """Normaliza nome removendo acentos, espaços extras e diferença de maiúsculas."""
+    s = " ".join((s or "").strip().split()).lower()
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch)
+    )
+
+
+def find_duplicate(tipo, name, exclude_id=None):
+    """Retorna o nome já cadastrado se houver duplicidade na mesma categoria."""
+    alvo = _norm_name(name)
+    if not alvo:
+        return None
+    with get_cursor() as cur:
+        cur.execute("SELECT id, name FROM places WHERE type=%s", (tipo,))
+        for r in cur.fetchall():
+            if exclude_id is not None and r["id"] == exclude_id:
+                continue
+            if _norm_name(r["name"]) == alvo:
+                return r["name"]
+    return None
+
+
 def list_places(tipo):
     with get_cursor() as cur:
         cur.execute("SELECT * FROM places WHERE type=%s ORDER BY name", (tipo,))
@@ -181,29 +195,89 @@ def _traduzir_culinaria(raw):
     return " / ".join(dict.fromkeys(partes))
 
 
+def _traduzir_tipo_osm(osm_val):
+    return {
+        "restaurant": "Restaurante",
+        "bar": "Bar",
+        "pub": "Pub / Bar",
+        "cafe": "Café",
+        "fast_food": "Lanchonete",
+        "hotel": "Hotel",
+        "resort": "Resort",
+        "hostel": "Hostel",
+        "guest_house": "Pousada",
+    }.get(osm_val or "", "")
+
+
+def _buscar_photon(name, tipo):
+    """Busca gratuita via Photon (OpenStreetMap) com foco em Brasília."""
+    params = urllib.parse.urlencode({
+        "q": f"{name} Brasília",
+        "lat": -15.7939,
+        "lon": -47.8828,
+        "limit": 5,
+    })
+    req = urllib.request.Request(
+        f"https://photon.komoot.io/api/?{params}",
+        headers={"User-Agent": "GuiaJadsonAndreia/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            features = json.loads(resp.read().decode("utf-8")).get("features", [])
+    except Exception:
+        return {}
+
+    if not features:
+        return {}
+
+    alvos = (
+        ("hotel", "hostel", "motel", "guest_house", "resort")
+        if tipo == "h"
+        else ("restaurant", "bar", "pub", "cafe", "fast_food", "food_court")
+    )
+
+    def _eh_df(feat):
+        props = feat.get("properties", {})
+        txt = f"{props.get('city', '')} {props.get('state', '')} {props.get('county', '')}".lower()
+        return "brasília" in txt or "brasilia" in txt or "distrito federal" in txt
+
+    candidatos = [f for f in features if _eh_df(f)] or features
+    escolhido = next(
+        (f for f in candidatos if f.get("properties", {}).get("osm_value") in alvos),
+        candidatos[0],
+    )
+    props = escolhido.get("properties", {})
+
+    partes_end = []
+    for campo in ("street", "housenumber", "district", "locality"):
+        val = props.get(campo)
+        if val and val not in partes_end and val.lower() not in ("brasília", "brasilia"):
+            partes_end.append(str(val))
+    endereco = ", ".join(partes_end)
+
+    categoria = _traduzir_tipo_osm(props.get("osm_value"))
+    return {"categoria": categoria, "endereco": endereco}
+
+
 def _buscar_osm(name, tipo):
-    """Busca gratuita de endereço, categoria e contato no OpenStreetMap (Nominatim)."""
-    itens = []
-    for consulta in (f"{name}, Brasília, DF", f"{name}, Distrito Federal"):
-        params = urllib.parse.urlencode({
-            "q": consulta,
-            "format": "jsonv2",
-            "addressdetails": 1,
-            "extratags": 1,
-            "limit": 4,
-            "countrycodes": "br",
-        })
-        req = urllib.request.Request(
-            f"https://nominatim.openstreetmap.org/search?{params}",
-            headers={"User-Agent": "GuiaJadsonAndreia/1.0 (uso pessoal)"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                itens = json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            itens = []
-        if itens:
-            break
+    """Busca complementar no OpenStreetMap (Nominatim) para telefone, site e culinária."""
+    params = urllib.parse.urlencode({
+        "q": f"{name}, Brasília, DF",
+        "format": "jsonv2",
+        "addressdetails": 1,
+        "extratags": 1,
+        "limit": 3,
+        "countrycodes": "br",
+    })
+    req = urllib.request.Request(
+        f"https://nominatim.openstreetmap.org/search?{params}",
+        headers={"User-Agent": "GuiaJadsonAndreia/1.0 (contato: pessoal)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            itens = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return {}
 
     if not itens:
         return {}
@@ -225,29 +299,7 @@ def _buscar_osm(name, tipo):
             partes_end.append(val)
     endereco = ", ".join(partes_end)
 
-    if not endereco and item.get("display_name"):
-        pedacos = [
-            x.strip()
-            for x in item["display_name"].split(",")
-            if x.strip().lower() not in (name.lower(), "brasília", "distrito federal", "brasil")
-            and not re.fullmatch(r"\d{5}-?\d{3}", x.strip())
-        ]
-        endereco = ", ".join(pedacos[:2])
-
-    categoria = _traduzir_culinaria(tags.get("cuisine") or "")
-    if not categoria and item.get("type"):
-        traducao = {
-            "restaurant": "Restaurante",
-            "bar": "Bar",
-            "pub": "Pub / Bar",
-            "cafe": "Café",
-            "fast_food": "Lanchonete",
-            "hotel": "Hotel",
-            "resort": "Resort",
-            "hostel": "Hostel",
-        }
-        categoria = traducao.get(item["type"], "")
-
+    categoria = _traduzir_culinaria(tags.get("cuisine") or "") or _traduzir_tipo_osm(item.get("type"))
     tel = tags.get("phone") or tags.get("contact:phone") or ""
     site = tags.get("website") or tags.get("contact:website") or ""
     contato = " | ".join(x for x in (tel, site) if x)
@@ -316,22 +368,38 @@ def _extrair_endereco_df(texto):
     return regiao
 
 
+def _buscar_web(name, tipo):
+    """Busca web gratuita via ddgs (compatível com ddgs v9+)."""
+    from ddgs import DDGS
+
+    what = "hotel" if tipo == "h" else "restaurante"
+    consultas = [
+        f"{what} {name} Brasília DF endereço telefone",
+        f"{name} Brasília",
+    ]
+    for q in consultas:
+        try:
+            res = list(DDGS().text(q, region="br-pt", max_results=5) or [])
+            if res:
+                return res
+        except Exception:
+            continue
+    return []
+
+
 def lookup_online(name, tipo):
-    """Busca gratuita combinando OpenStreetMap (Nominatim) + metabusca web (ddgs)."""
+    """Busca gratuita combinando Photon + OpenStreetMap + busca web (ddgs)."""
     dados = {"categoria": "", "endereco": "", "preco": "", "contato": "", "resumo": ""}
-    dados.update({k: v for k, v in _buscar_osm(name, tipo).items() if v})
 
-    resultados = []
-    try:
-        from ddgs import DDGS
+    for k, v in _buscar_osm(name, tipo).items():
+        if v:
+            dados[k] = v
 
-        what = "hotel" if tipo == "h" else "restaurante"
-        query = f"{what} {name} Brasília DF endereço telefone"
-        with DDGS() as ddgs:
-            resultados = list(ddgs.text(query, region="br-pt", max_results=5))
-    except Exception:
-        resultados = []
+    for k, v in _buscar_photon(name, tipo).items():
+        if v and not dados[k]:
+            dados[k] = v
 
+    resultados = _buscar_web(name, tipo)
     if resultados:
         texto = " ".join(
             f"{r.get('title', '')} {r.get('body', '')}" for r in resultados
@@ -374,11 +442,6 @@ def lookup_online(name, tipo):
     return dados
 
 
-def clear_lookup_fields(pid, campos):
-    for campo in campos:
-        st.session_state.pop(f"{campo}_{pid}", None)
-
-
 # ---------------------------------------------------------------- interface
 st.set_page_config(page_title="Guia Jadson & Andreia", page_icon="🍽️", layout="centered")
 init_db()
@@ -388,6 +451,8 @@ st.caption("Restaurantes e hotéis de Brasília")
 
 if "msg_global" in st.session_state:
     st.success(st.session_state.pop("msg_global"))
+if "msg_warn" in st.session_state:
+    st.warning(st.session_state.pop("msg_warn"))
 
 aba = st.radio(
     "Seção",
@@ -424,9 +489,20 @@ with st.expander("➕ Adicionar " + ("restaurante" if tipo == "r" else "hotel"))
             "Nome",
             placeholder="Ex.: Taypá" if tipo == "r" else "Ex.: B Hotel Brasília",
         )
-        if st.form_submit_button("Adicionar", type="primary") and novo.strip():
-            add_place(tipo, novo.strip())
-            st.session_state["msg_global"] = f'"{novo.strip()}" adicionado à lista!'
+        if st.form_submit_button("Adicionar", type="primary"):
+            nome_limpo = " ".join(novo.split())
+            if not nome_limpo:
+                st.session_state["msg_warn"] = "Digite um nome antes de adicionar."
+                st.rerun()
+            duplicado = find_duplicate(tipo, nome_limpo)
+            if duplicado:
+                rotulo_tipo = "restaurante" if tipo == "r" else "hotel"
+                st.session_state["msg_warn"] = (
+                    f'Já existe um {rotulo_tipo} cadastrado com o nome "{duplicado}".'
+                )
+                st.rerun()
+            add_place(tipo, nome_limpo)
+            st.session_state["msg_global"] = f'"{nome_limpo}" adicionado à lista!'
             st.rerun()
 
 places = list_places(tipo)
@@ -450,6 +526,7 @@ if not places:
 
 for p in places:
     pid = p["id"]
+    ver = st.session_state.get(f"ver_{pid}", 0)
     media = average(p)
     titulo = f"{'✅' if p['done'] else '⬜'} {p['name']}"
     if media:
@@ -458,12 +535,13 @@ for p in places:
     manter_aberto = (
         f"msg_{pid}" in st.session_state
         or f"msg_ok_{pid}" in st.session_state
+        or f"msg_warn_{pid}" in st.session_state
         or st.session_state.get(f"confirm_{pid}", False)
     )
 
     with st.expander(titulo, expanded=manter_aberto):
         b1, b2 = st.columns(2)
-        buscar_click = b1.button("🔍 Buscar dados grátis", key=f"look_{pid}")
+        buscar_click = b1.button("🔍 Buscar dados", key=f"look_{pid}")
         maps_url = (
             "https://www.google.com/maps/search/?api=1&query="
             + urllib.parse.quote(f"{p['name']} Brasília DF")
@@ -472,7 +550,7 @@ for p in places:
 
         if buscar_click:
             try:
-                with st.spinner("Buscando no OpenStreetMap e na web..."):
+                with st.spinner("Buscando dados..."):
                     d = lookup_online(p["name"], tipo)
                 mapa = {
                     "kind": d.get("categoria"),
@@ -483,7 +561,7 @@ for p in places:
                 novos = {k: str(v).strip() for k, v in mapa.items() if v and str(v).strip()}
                 if novos:
                     update_place(pid, **novos)
-                    clear_lookup_fields(pid, novos.keys())
+                    st.session_state[f"ver_{pid}"] = ver + 1
                     lista_campos = ", ".join(NOMES_CAMPOS[k] for k in novos)
                     resumo = d.get("resumo", "")
                     st.session_state[f"msg_{pid}"] = (
@@ -492,7 +570,7 @@ for p in places:
                 else:
                     resumo = d.get("resumo", "")
                     st.session_state[f"msg_{pid}"] = (
-                        f"Nenhum campo estruturado encontrado. {resumo}"
+                        f"Nenhum campo encontrado automaticamente. {resumo}"
                     ).strip()
                 st.rerun()
             except Exception as e:
@@ -500,99 +578,4 @@ for p in places:
 
         if f"msg_{pid}" in st.session_state:
             st.info(st.session_state.pop(f"msg_{pid}"))
-        if f"msg_ok_{pid}" in st.session_state:
-            st.success(st.session_state.pop(f"msg_ok_{pid}"))
-
-        with st.form(f"form_{pid}"):
-            a, b = st.columns(2)
-            name = a.text_input("Nome", p["name"] or "", key=f"name_{pid}")
-            kind = b.text_input("Tipo / categoria", p["kind"] or "", key=f"kind_{pid}")
-            area = a.text_input("Região / endereço", p["area"] or "", key=f"area_{pid}")
-            price = b.text_input("Faixa de preço", p["price"] or "", key=f"price_{pid}")
-            contact = st.text_input("Telefone / site", p["contact"] or "", key=f"contact_{pid}")
-
-            done = st.checkbox(rotulo_feito, bool(p["done"]), key=f"done_{pid}")
-            dia = parse_date(p["done_date"])
-            done_date = st.date_input("Data", dia, format="DD/MM/YYYY", key=f"date_{pid}")
-
-            extra = {}
-            if tipo == "r":
-                extra["dish_chosen"] = st.text_input(
-                    "Prato escolhido", p["dish_chosen"] or "", key=f"dc_{pid}"
-                )
-                extra["dish_eaten"] = st.text_input(
-                    "Prato consumido", p["dish_eaten"] or "", key=f"de_{pid}"
-                )
-                extra["spent"] = st.number_input(
-                    "Quanto gastei (R$)",
-                    min_value=0.0,
-                    step=10.0,
-                    value=float(p["spent"] or 0),
-                    key=f"spent_{pid}",
-                )
-            else:
-                atual = p["room"] if p["room"] in ROOMS else ""
-                extra["room"] = st.selectbox(
-                    "Tipo de quarto escolhido",
-                    ROOMS,
-                    index=ROOMS.index(atual),
-                    key=f"room_{pid}",
-                )
-                x, y = st.columns(2)
-                extra["nights"] = x.number_input(
-                    "Nº de noites",
-                    min_value=0,
-                    step=1,
-                    value=int(p["nights"] or 0),
-                    key=f"nights_{pid}",
-                )
-                extra["rate"] = y.number_input(
-                    "Valor da diária (R$)",
-                    min_value=0.0,
-                    step=10.0,
-                    value=float(p["rate"] or 0),
-                    key=f"rate_{pid}",
-                )
-
-            st.markdown("**Avaliações** (0 = sem nota)")
-            atuais = json.loads(p["ratings"] or "{}")
-            notas = {}
-            for k, label in RATINGS[tipo]:
-                notas[k] = st.slider(
-                    label, 0, 5, int(atuais.get(k, 0)), key=f"r_{k}_{pid}"
-                )
-
-            notes = st.text_area("Observações", p["notes"] or "", key=f"notes_{pid}")
-
-            if st.form_submit_button("💾 Salvar", type="primary"):
-                update_place(
-                    pid,
-                    name=name,
-                    kind=kind,
-                    area=area,
-                    price=price,
-                    contact=contact,
-                    done=int(done),
-                    done_date=done_date.isoformat() if done else None,
-                    notes=notes,
-                    ratings=json.dumps(notas),
-                    **extra,
-                )
-                st.session_state[f"msg_ok_{pid}"] = "Alterações salvas!"
-                st.rerun()
-
-        if st.button("🗑️ Excluir", key=f"del_{pid}"):
-            st.session_state[f"confirm_{pid}"] = True
-            st.rerun()
-
-        if st.session_state.get(f"confirm_{pid}"):
-            st.warning("Excluir definitivamente?")
-            e1, e2 = st.columns(2)
-            if e1.button("Sim, excluir", key=f"yes_{pid}"):
-                delete_place(pid)
-                st.session_state.pop(f"confirm_{pid}", None)
-                st.session_state["msg_global"] = f'"{p["name"]}" removido.'
-                st.rerun()
-            if e2.button("Cancelar", key=f"no_{pid}"):
-                st.session_state.pop(f"confirm_{pid}", None)
-                st.rerun()
+        if f"msg_ok_{pid}" in st.session_
