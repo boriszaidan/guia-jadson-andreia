@@ -361,7 +361,7 @@ for p in places:
 
     with st.expander(titulo, expanded=manter_aberto):
         b1, b2 = st.columns(2)
-        preencher_click = b1.button("✨ Preencher dados", key=f"fill_{pid}")
+        preencher_click = b1.button("✨ Preencher Campos", key=f"fill_{pid}")
         maps_url = (
             "https://www.google.com/maps/search/?api=1&query="
             + urllib.parse.quote(f"{p['name']} Brasília DF")
