@@ -16,7 +16,17 @@ from psycopg2.extras import RealDictCursor
 import streamlit as st
 
 SEED = [
-    ("r", "Dom Francisco", "Contemporânea", "Asa Sul", "$$$"), ("r", "Piantella", "Italiana / Brasileira", "Asa Sul", "$$$"), ("r", "Beirute", "Bar / Árabe", "Asa Sul", "$$"), ("r", "Mangai", "Nordestina (self-service)", "Asa Norte", "$$"), ("r", "Bar Brasília", "Bar / Chopp", "Asa Sul", "$$"), ("r", "Pobre Juan", "Churrascaria", "Plano Piloto", "$$$"), ("h", "Brasília Palace Hotel", "Luxo / Histórico", "Plano Piloto", "$$$$"), ("h", "Kubitschek Plaza Hotel", "Executivo", "Setor Hoteleiro Norte", "$$$"), ("h", "Meliá Brasil 21", "Executivo", "Setor Hoteleiro Sul", "$$$"), ("h", "Windsor Plaza Brasília", "Executivo", "Setor Hoteleiro Sul", "$$$"), ("h", "Royal Tulip Brasília Alvorada", "Resort urbano", "Lago Norte", "$$$$"),
+    ("r", "Dom Francisco", "Contemporânea", "Asa Sul", "$$$"),
+    ("r", "Piantella", "Italiana / Brasileira", "Asa Sul", "$$$"),
+    ("r", "Beirute", "Bar / Árabe", "Asa Sul", "$$"),
+    ("r", "Mangai", "Nordestina (self-service)", "Asa Norte", "$$"),
+    ("r", "Bar Brasília", "Bar / Chopp", "Asa Sul", "$$"),
+    ("r", "Pobre Juan", "Churrascaria", "Plano Piloto", "$$$"),
+    ("h", "Brasília Palace Hotel", "Luxo / Histórico", "Plano Piloto", "$$$$"),
+    ("h", "Kubitschek Plaza Hotel", "Executivo", "Setor Hoteleiro Norte", "$$$"),
+    ("h", "Meliá Brasil 21", "Executivo", "Setor Hoteleiro Sul", "$$$"),
+    ("h", "Windsor Plaza Brasília", "Executivo", "Setor Hoteleiro Sul", "$$$"),
+    ("h", "Royal Tulip Brasília Alvorada", "Resort urbano", "Lago Norte", "$$$$"),
 ]
 
 RATINGS = {
@@ -578,4 +588,111 @@ for p in places:
 
         if f"msg_{pid}" in st.session_state:
             st.info(st.session_state.pop(f"msg_{pid}"))
-        if f"msg_ok_{pid}" in st.session_
+        if f"msg_ok_{pid}" in st.session_state:
+            st.success(st.session_state.pop(f"msg_ok_{pid}"))
+        if f"msg_warn_{pid}" in st.session_state:
+            st.warning(st.session_state.pop(f"msg_warn_{pid}"))
+
+        with st.form(f"form_{pid}"):
+            a, b = st.columns(2)
+            name = a.text_input("Nome", p["name"] or "", key=f"name_{pid}_{ver}")
+            kind = b.text_input("Tipo / categoria", p["kind"] or "", key=f"kind_{pid}_{ver}")
+            area = a.text_input("Região / endereço", p["area"] or "", key=f"area_{pid}_{ver}")
+            price = b.text_input("Faixa de preço", p["price"] or "", key=f"price_{pid}_{ver}")
+            contact = st.text_input("Telefone / site", p["contact"] or "", key=f"contact_{pid}_{ver}")
+
+            done = st.checkbox(rotulo_feito, bool(p["done"]), key=f"done_{pid}_{ver}")
+            dia = parse_date(p["done_date"])
+            done_date = st.date_input("Data", dia, format="DD/MM/YYYY", key=f"date_{pid}_{ver}")
+
+            extra = {}
+            if tipo == "r":
+                extra["dish_chosen"] = st.text_input(
+                    "Prato escolhido", p["dish_chosen"] or "", key=f"dc_{pid}_{ver}"
+                )
+                extra["dish_eaten"] = st.text_input(
+                    "Prato consumido", p["dish_eaten"] or "", key=f"de_{pid}_{ver}"
+                )
+                extra["spent"] = st.number_input(
+                    "Quanto gastei (R$)",
+                    min_value=0.0,
+                    step=10.0,
+                    value=float(p["spent"] or 0),
+                    key=f"spent_{pid}_{ver}",
+                )
+            else:
+                atual = p["room"] if p["room"] in ROOMS else ""
+                extra["room"] = st.selectbox(
+                    "Tipo de quarto escolhido",
+                    ROOMS,
+                    index=ROOMS.index(atual),
+                    key=f"room_{pid}_{ver}",
+                )
+                x, y = st.columns(2)
+                extra["nights"] = x.number_input(
+                    "Nº de noites",
+                    min_value=0,
+                    step=1,
+                    value=int(p["nights"] or 0),
+                    key=f"nights_{pid}_{ver}",
+                )
+                extra["rate"] = y.number_input(
+                    "Valor da diária (R$)",
+                    min_value=0.0,
+                    step=10.0,
+                    value=float(p["rate"] or 0),
+                    key=f"rate_{pid}_{ver}",
+                )
+
+            st.markdown("**Avaliações** (0 = sem nota)")
+            atuais = json.loads(p["ratings"] or "{}")
+            notas = {}
+            for k, label in RATINGS[tipo]:
+                notas[k] = st.slider(
+                    label, 0, 5, int(atuais.get(k, 0)), key=f"r_{k}_{pid}_{ver}"
+                )
+
+            notes = st.text_area("Observações", p["notes"] or "", key=f"notes_{pid}_{ver}")
+
+            if st.form_submit_button("💾 Salvar", type="primary"):
+                nome_limpo = " ".join(name.split())
+                if not nome_limpo:
+                    st.session_state[f"msg_warn_{pid}"] = "O nome não pode ficar em branco."
+                    st.rerun()
+                duplicado = find_duplicate(tipo, nome_limpo, exclude_id=pid)
+                if duplicado:
+                    st.session_state[f"msg_warn_{pid}"] = (
+                        f'Já existe outro cadastro com o nome "{duplicado}". Escolha outro nome.'
+                    )
+                    st.rerun()
+                update_place(
+                    pid,
+                    name=nome_limpo,
+                    kind=kind,
+                    area=area,
+                    price=price,
+                    contact=contact,
+                    done=int(done),
+                    done_date=done_date.isoformat() if done else None,
+                    notes=notes,
+                    ratings=json.dumps(notas),
+                    **extra,
+                )
+                st.session_state[f"msg_ok_{pid}"] = "Alterações salvas!"
+                st.rerun()
+
+        if st.button("🗑️ Excluir", key=f"del_{pid}"):
+            st.session_state[f"confirm_{pid}"] = True
+            st.rerun()
+
+        if st.session_state.get(f"confirm_{pid}"):
+            st.warning("Excluir definitivamente?")
+            e1, e2 = st.columns(2)
+            if e1.button("Sim, excluir", key=f"yes_{pid}"):
+                delete_place(pid)
+                st.session_state.pop(f"confirm_{pid}", None)
+                st.session_state["msg_global"] = f'"{p["name"]}" removido.'
+                st.rerun()
+            if e2.button("Cancelar", key=f"no_{pid}"):
+                st.session_state.pop(f"confirm_{pid}", None)
+                st.rerun()
