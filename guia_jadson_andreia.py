@@ -293,6 +293,228 @@ def parse_date(iso_str):
         return date.today()
 
 
+# ---------------------------------------------------------------- seção isolada
+def render_secao(tipo):
+    rotulo_feito = "Já visitei" if tipo == "r" else "Já pernoitei"
+    rotulo_singular = "restaurante" if tipo == "r" else "hotel"
+
+    if f"msg_global_{tipo}" in st.session_state:
+        st.success(st.session_state.pop(f"msg_global_{tipo}"))
+    if f"msg_warn_{tipo}" in st.session_state:
+        st.warning(st.session_state.pop(f"msg_warn_{tipo}"))
+
+    c1, c2 = st.columns([2, 1])
+    busca = (
+        c1.text_input(
+            "Buscar",
+            placeholder="Nome, região, prato..." if tipo == "r" else "Nome, região, quarto...",
+            label_visibility="collapsed",
+            key=f"busca_{tipo}",
+        )
+        .lower()
+        .strip()
+    )
+    filtro = c2.selectbox(
+        "Filtro",
+        [
+            "Todos",
+            "Visitados" if tipo == "r" else "Pernoitados",
+            "Não visitados" if tipo == "r" else "Não pernoitados",
+        ],
+        label_visibility="collapsed",
+        key=f"filtro_{tipo}",
+    )
+
+    with st.expander(f"➕ Adicionar {rotulo_singular}"):
+        with st.form(f"form_novo_{tipo}", clear_on_submit=True):
+            novo = st.text_input(
+                "Nome",
+                placeholder="Ex.: Taypá" if tipo == "r" else "Ex.: B Hotel Brasília",
+                key=f"novo_nome_{tipo}",
+            )
+            if st.form_submit_button("Adicionar", type="primary"):
+                nome_limpo = " ".join(novo.split())
+                if not nome_limpo:
+                    st.session_state[f"msg_warn_{tipo}"] = "Digite um nome antes de adicionar."
+                    st.rerun()
+                duplicado = find_duplicate(tipo, nome_limpo)
+                if duplicado:
+                    st.session_state[f"msg_warn_{tipo}"] = f'Já existe um {rotulo_singular} cadastrado com o nome "{duplicado}".'
+                    st.rerun()
+                add_place(tipo, nome_limpo)
+                st.session_state[f"msg_global_{tipo}"] = f'"{nome_limpo}" adicionado à lista!'
+                st.rerun()
+
+    places = list_places(tipo)
+    if busca:
+        places = [
+            p
+            for p in places
+            if busca
+            in " ".join(
+                str(p[k] or "")
+                for k in ("name", "kind", "area", "notes", "dish_chosen", "dish_eaten", "room")
+            ).lower()
+        ]
+    if filtro.startswith(("Visitados", "Pernoitados")):
+        places = [p for p in places if p["done"]]
+    elif filtro.startswith("Não"):
+        places = [p for p in places if not p["done"]]
+
+    if not places:
+        st.info("Nada por aqui ainda.")
+        return
+
+    for p in places:
+        pid = p["id"]
+        ver = st.session_state.get(f"ver_{pid}", 0)
+        media = average(p)
+        titulo = f"{'✅' if p['done'] else '⬜'} {p['name']}"
+        if media:
+            titulo += f"  ·  {stars(media)}"
+
+        manter_aberto = (
+            f"msg_{pid}" in st.session_state
+            or f"msg_ok_{pid}" in st.session_state
+            or f"msg_warn_{pid}" in st.session_state
+            or st.session_state.get(f"confirm_{pid}", False)
+        )
+
+        with st.expander(titulo, expanded=manter_aberto):
+            b1, b2 = st.columns(2)
+            preencher_click = b1.button("✨ Preencher dados", key=f"fill_{tipo}_{pid}")
+            maps_url = (
+                "https://www.google.com/maps/search/?api=1&query="
+                + urllib.parse.quote(f"{p['name']} Brasília DF")
+            )
+            b2.link_button("📍 Abrir no Google Maps", maps_url)
+
+            if preencher_click:
+                try:
+                    with st.spinner("Buscando no Google Maps..."):
+                        d = lookup_google_maps(p["name"], tipo)
+                    novos = {k: v for k, v in d.items() if v}
+                    if novos:
+                        update_place(pid, **novos)
+                        st.session_state[f"ver_{pid}"] = ver + 1
+                        lista_campos = ", ".join(NOMES_CAMPOS[k] for k in novos)
+                        st.session_state[f"msg_ok_{pid}"] = f"Preenchido pelo Google Maps: {lista_campos}."
+                    else:
+                        st.session_state[f"msg_warn_{pid}"] = "O Google Maps não retornou dados extras para este lugar."
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+
+            if f"msg_{pid}" in st.session_state:
+                st.info(st.session_state.pop(f"msg_{pid}"))
+            if f"msg_ok_{pid}" in st.session_state:
+                st.success(st.session_state.pop(f"msg_ok_{pid}"))
+            if f"msg_warn_{pid}" in st.session_state:
+                st.warning(st.session_state.pop(f"msg_warn_{pid}"))
+
+            with st.form(f"form_{tipo}_{pid}"):
+                a, b = st.columns(2)
+                name = a.text_input("Nome", p["name"] or "", key=f"name_{tipo}_{pid}_{ver}")
+                kind = b.text_input("Tipo / categoria", p["kind"] or "", key=f"kind_{tipo}_{pid}_{ver}")
+                area = a.text_input("Região / endereço", p["area"] or "", key=f"area_{tipo}_{pid}_{ver}")
+                price = b.text_input("Faixa de preço", p["price"] or "", key=f"price_{tipo}_{pid}_{ver}")
+                contact = st.text_input("Telefone / site", p["contact"] or "", key=f"contact_{tipo}_{pid}_{ver}")
+
+                done = st.checkbox(rotulo_feito, bool(p["done"]), key=f"done_{tipo}_{pid}_{ver}")
+                dia = parse_date(p["done_date"])
+                done_date = st.date_input("Data", dia, format="DD/MM/YYYY", key=f"date_{tipo}_{pid}_{ver}")
+
+                extra = {}
+                if tipo == "r":
+                    extra["dish_chosen"] = st.text_input(
+                        "Prato escolhido", p["dish_chosen"] or "", key=f"dc_{pid}_{ver}"
+                    )
+                    extra["dish_eaten"] = st.text_input(
+                        "Prato consumido", p["dish_eaten"] or "", key=f"de_{pid}_{ver}"
+                    )
+                    extra["spent"] = st.number_input(
+                        "Quanto gastei (R$)",
+                        min_value=0.0,
+                        step=10.0,
+                        value=float(p["spent"] or 0),
+                        key=f"spent_{pid}_{ver}",
+                    )
+                else:
+                    atual = p["room"] if p["room"] in ROOMS else ""
+                    extra["room"] = st.selectbox(
+                        "Tipo de quarto escolhido",
+                        ROOMS,
+                        index=ROOMS.index(atual),
+                        key=f"room_{pid}_{ver}",
+                    )
+                    x, y = st.columns(2)
+                    extra["nights"] = x.number_input(
+                        "Nº de noites",
+                        min_value=0,
+                        step=1,
+                        value=int(p["nights"] or 0),
+                        key=f"nights_{pid}_{ver}",
+                    )
+                    extra["rate"] = y.number_input(
+                        "Valor da diária (R$)",
+                        min_value=0.0,
+                        step=10.0,
+                        value=float(p["rate"] or 0),
+                        key=f"rate_{pid}_{ver}",
+                    )
+
+                st.markdown("**Avaliações** (0 = sem nota)")
+                atuais = json.loads(p["ratings"] or "{}")
+                notas = {}
+                for k, label in RATINGS[tipo]:
+                    notas[k] = st.slider(
+                        label, 0, 5, int(atuais.get(k, 0)), key=f"r_{tipo}_{k}_{pid}_{ver}"
+                    )
+
+                notes = st.text_area("Observações", p["notes"] or "", key=f"notes_{tipo}_{pid}_{ver}")
+
+                if st.form_submit_button("💾 Salvar", type="primary"):
+                    nome_limpo = " ".join(name.split())
+                    if not nome_limpo:
+                        st.session_state[f"msg_warn_{pid}"] = "O nome não pode ficar em branco."
+                        st.rerun()
+                    duplicado = find_duplicate(tipo, nome_limpo, exclude_id=pid)
+                    if duplicado:
+                        st.session_state[f"msg_warn_{pid}"] = f'Já existe outro cadastro com o nome "{duplicado}". Escolha outro nome.'
+                        st.rerun()
+                    update_place(
+                        pid,
+                        name=nome_limpo,
+                        kind=kind,
+                        area=area,
+                        price=price,
+                        contact=contact,
+                        done=int(done),
+                        done_date=done_date.isoformat() if done else None,
+                        notes=notes,
+                        ratings=json.dumps(notas),
+                        **extra,
+                    )
+                    st.session_state[f"msg_ok_{pid}"] = "Alterações salvas!"
+                    st.rerun()
+
+            if st.button("🗑️ Excluir", key=f"del_{tipo}_{pid}"):
+                st.session_state[f"confirm_{pid}"] = True
+                st.rerun()
+
+            if st.session_state.get(f"confirm_{pid}"):
+                st.warning("Excluir definitivamente?")
+                e1, e2 = st.columns(2)
+                if e1.button("Sim, excluir", key=f"yes_{tipo}_{pid}"):
+                    delete_place(pid)
+                    st.session_state.pop(f"confirm_{pid}", None)
+                    st.session_state[f"msg_global_{tipo}"] = f'"{p["name"]}" removido.'
+                    st.rerun()
+                if e2.button("Cancelar", key=f"no_{tipo}_{pid}"):
+                    st.session_state.pop(f"confirm_{pid}", None)
+                    st.rerun()
+
+
 # ---------------------------------------------------------------- interface
 st.set_page_config(page_title="Guia Jadson & Andreia", page_icon="🍽️", layout="centered")
 init_db()
@@ -300,227 +522,10 @@ init_db()
 st.title("🍽️ Guia Jadson & Andreia")
 st.caption("Restaurantes e hotéis de Brasília")
 
-if "msg_global" in st.session_state:
-    st.success(st.session_state.pop("msg_global"))
-if "msg_warn" in st.session_state:
-    st.warning(st.session_state.pop("msg_warn"))
+tab_restaurantes, tab_hoteis = st.tabs(["🍽️ Restaurantes", "🏨 Hotéis"])
 
-aba = st.radio(
-    "Seção",
-    ["Restaurantes", "Hotéis"],
-    horizontal=True,
-    label_visibility="collapsed",
-    key="aba_secao",
-)
-tipo = "h" if aba == "Hotéis" else "r"
-rotulo_feito = "Já visitei" if tipo == "r" else "Já pernoitei"
+with tab_restaurantes:
+    render_secao("r")
 
-c1, c2 = st.columns([2, 1])
-busca = (
-    c1.text_input(
-        "Buscar",
-        placeholder="Nome, região, prato..." if tipo == "r" else "Nome, região, quarto...",
-        label_visibility="collapsed",
-        key=f"busca_{tipo}",
-    )
-    .lower()
-    .strip()
-)
-filtro = c2.selectbox(
-    "Filtro",
-    [
-        "Todos",
-        "Visitados" if tipo == "r" else "Pernoitados",
-        "Não visitados" if tipo == "r" else "Não pernoitados",
-    ],
-    label_visibility="collapsed",
-    key=f"filtro_{tipo}",
-)
-
-with st.expander("➕ Adicionar " + ("restaurante" if tipo == "r" else "hotel")):
-    with st.form(f"form_novo_{tipo}", clear_on_submit=True):
-        novo = st.text_input(
-            "Nome",
-            placeholder="Ex.: Taypá" if tipo == "r" else "Ex.: B Hotel Brasília",
-        )
-        if st.form_submit_button("Adicionar", type="primary"):
-            nome_limpo = " ".join(novo.split())
-            if not nome_limpo:
-                st.session_state["msg_warn"] = "Digite um nome antes de adicionar."
-                st.rerun()
-            duplicado = find_duplicate(tipo, nome_limpo)
-            if duplicado:
-                rotulo_tipo = "restaurante" if tipo == "r" else "hotel"
-                st.session_state["msg_warn"] = f'Já existe um {rotulo_tipo} cadastrado com o nome "{duplicado}".'
-                st.rerun()
-            add_place(tipo, nome_limpo)
-            st.session_state["msg_global"] = f'"{nome_limpo}" adicionado à lista!'
-            st.rerun()
-
-places = list_places(tipo)
-if busca:
-    places = [
-        p
-        for p in places
-        if busca
-        in " ".join(
-            str(p[k] or "")
-            for k in ("name", "kind", "area", "notes", "dish_chosen", "dish_eaten", "room")
-        ).lower()
-    ]
-if filtro.startswith(("Visitados", "Pernoitados")):
-    places = [p for p in places if p["done"]]
-elif filtro.startswith("Não"):
-    places = [p for p in places if not p["done"]]
-
-if not places:
-    st.info("Nada por aqui ainda.")
-
-for p in places:
-    pid = p["id"]
-    ver = st.session_state.get(f"ver_{pid}", 0)
-    media = average(p)
-    titulo = f"{'✅' if p['done'] else '⬜'} {p['name']}"
-    if media:
-        titulo += f"  ·  {stars(media)}"
-
-    manter_aberto = (
-        f"msg_{pid}" in st.session_state
-        or f"msg_ok_{pid}" in st.session_state
-        or f"msg_warn_{pid}" in st.session_state
-        or st.session_state.get(f"confirm_{pid}", False)
-    )
-
-    with st.expander(titulo, expanded=manter_aberto):
-        b1, b2 = st.columns(2)
-        preencher_click = b1.button("✨ Preencher dados", key=f"fill_{tipo}_{pid}")
-        maps_url = (
-            "https://www.google.com/maps/search/?api=1&query="
-            + urllib.parse.quote(f"{p['name']} Brasília DF")
-        )
-        b2.link_button("📍 Abrir no Google Maps", maps_url)
-
-        if preencher_click:
-            try:
-                with st.spinner("Buscando no Google Maps..."):
-                    d = lookup_google_maps(p["name"], tipo)
-                novos = {k: v for k, v in d.items() if v}
-                if novos:
-                    update_place(pid, **novos)
-                    st.session_state[f"ver_{pid}"] = ver + 1
-                    lista_campos = ", ".join(NOMES_CAMPOS[k] for k in novos)
-                    st.session_state[f"msg_ok_{pid}"] = f"Preenchido pelo Google Maps: {lista_campos}."
-                else:
-                    st.session_state[f"msg_warn_{pid}"] = "O Google Maps não retornou dados extras para este lugar."
-                st.rerun()
-            except Exception as e:
-                st.error(str(e))
-
-        if f"msg_{pid}" in st.session_state:
-            st.info(st.session_state.pop(f"msg_{pid}"))
-        if f"msg_ok_{pid}" in st.session_state:
-            st.success(st.session_state.pop(f"msg_ok_{pid}"))
-        if f"msg_warn_{pid}" in st.session_state:
-            st.warning(st.session_state.pop(f"msg_warn_{pid}"))
-
-        with st.form(f"form_{tipo}_{pid}"):
-            a, b = st.columns(2)
-            name = a.text_input("Nome", p["name"] or "", key=f"name_{tipo}_{pid}_{ver}")
-            kind = b.text_input("Tipo / categoria", p["kind"] or "", key=f"kind_{tipo}_{pid}_{ver}")
-            area = a.text_input("Região / endereço", p["area"] or "", key=f"area_{tipo}_{pid}_{ver}")
-            price = b.text_input("Faixa de preço", p["price"] or "", key=f"price_{tipo}_{pid}_{ver}")
-            contact = st.text_input("Telefone / site", p["contact"] or "", key=f"contact_{tipo}_{pid}_{ver}")
-
-            done = st.checkbox(rotulo_feito, bool(p["done"]), key=f"done_{tipo}_{pid}_{ver}")
-            dia = parse_date(p["done_date"])
-            done_date = st.date_input("Data", dia, format="DD/MM/YYYY", key=f"date_{tipo}_{pid}_{ver}")
-
-            extra = {}
-            if tipo == "r":
-                extra["dish_chosen"] = st.text_input(
-                    "Prato escolhido", p["dish_chosen"] or "", key=f"dc_{pid}_{ver}"
-                )
-                extra["dish_eaten"] = st.text_input(
-                    "Prato consumido", p["dish_eaten"] or "", key=f"de_{pid}_{ver}"
-                )
-                extra["spent"] = st.number_input(
-                    "Quanto gastei (R$)",
-                    min_value=0.0,
-                    step=10.0,
-                    value=float(p["spent"] or 0),
-                    key=f"spent_{pid}_{ver}",
-                )
-            else:
-                atual = p["room"] if p["room"] in ROOMS else ""
-                extra["room"] = st.selectbox(
-                    "Tipo de quarto escolhido",
-                    ROOMS,
-                    index=ROOMS.index(atual),
-                    key=f"room_{pid}_{ver}",
-                )
-                x, y = st.columns(2)
-                extra["nights"] = x.number_input(
-                    "Nº de noites",
-                    min_value=0,
-                    step=1,
-                    value=int(p["nights"] or 0),
-                    key=f"nights_{pid}_{ver}",
-                )
-                extra["rate"] = y.number_input(
-                    "Valor da diária (R$)",
-                    min_value=0.0,
-                    step=10.0,
-                    value=float(p["rate"] or 0),
-                    key=f"rate_{pid}_{ver}",
-                )
-
-            st.markdown("**Avaliações** (0 = sem nota)")
-            atuais = json.loads(p["ratings"] or "{}")
-            notas = {}
-            for k, label in RATINGS[tipo]:
-                notas[k] = st.slider(
-                    label, 0, 5, int(atuais.get(k, 0)), key=f"r_{tipo}_{k}_{pid}_{ver}"
-                )
-
-            notes = st.text_area("Observações", p["notes"] or "", key=f"notes_{tipo}_{pid}_{ver}")
-
-            if st.form_submit_button("💾 Salvar", type="primary"):
-                nome_limpo = " ".join(name.split())
-                if not nome_limpo:
-                    st.session_state[f"msg_warn_{pid}"] = "O nome não pode ficar em branco."
-                    st.rerun()
-                duplicado = find_duplicate(tipo, nome_limpo, exclude_id=pid)
-                if duplicado:
-                    st.session_state[f"msg_warn_{pid}"] = f'Já existe outro cadastro com o nome "{duplicado}". Escolha outro nome.'
-                    st.rerun()
-                update_place(
-                    pid,
-                    name=nome_limpo,
-                    kind=kind,
-                    area=area,
-                    price=price,
-                    contact=contact,
-                    done=int(done),
-                    done_date=done_date.isoformat() if done else None,
-                    notes=notes,
-                    ratings=json.dumps(notas),
-                    **extra,
-                )
-                st.session_state[f"msg_ok_{pid}"] = "Alterações salvas!"
-                st.rerun()
-
-        if st.button("🗑️ Excluir", key=f"del_{tipo}_{pid}"):
-            st.session_state[f"confirm_{pid}"] = True
-            st.rerun()
-
-        if st.session_state.get(f"confirm_{pid}"):
-            st.warning("Excluir definitivamente?")
-            e1, e2 = st.columns(2)
-            if e1.button("Sim, excluir", key=f"yes_{tipo}_{pid}"):
-                delete_place(pid)
-                st.session_state.pop(f"confirm_{pid}", None)
-                st.session_state["msg_global"] = f'"{p["name"]}" removido.'
-                st.rerun()
-            if e2.button("Cancelar", key=f"no_{tipo}_{pid}"):
-                st.session_state.pop(f"confirm_{pid}", None)
-                st.rerun()
+with tab_hoteis:
+    render_secao("h")
